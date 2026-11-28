@@ -6,7 +6,7 @@
 #define SOCK_NAME         "clip-sync.sock"
 #define FALLBACK_SOCK     "/tmp/clip-sync-%u.sock"
 #define BRIDGE_PKG        "com.felix.clipsync"
-#define BRIDGE_CMD        "su -c 'for p in $(pidof app_process64 app_process32 app_process); do grep -q " BRIDGE_PKG ".ClipBridge /proc/$p/cmdline 2>/dev/null && kill $p; done; CLASSPATH=$(pm path " BRIDGE_PKG " | cut -d: -f2) exec app_process / " BRIDGE_PKG ".ClipBridge'"
+#define BRIDGE_CMD        "for p in $(pidof app_process64 app_process32 app_process); do grep -q " BRIDGE_PKG ".ClipBridge /proc/$p/cmdline 2>/dev/null && kill $p; done; CLASSPATH=$(pm path " BRIDGE_PKG " | cut -d: -f2) exec app_process / " BRIDGE_PKG ".ClipBridge"
 
 enum {
 	BACKOFF_INIT      = 1000,

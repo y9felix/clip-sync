@@ -8,7 +8,7 @@
         <provider
             android:name=".ClipProvider"
             android:authorities="com.felix.clipsync.provider"
-            android:exported="false"
+            android:exported="true"
             android:grantUriPermissions="true" />
     </application>
 </manifest>
