@@ -21,30 +21,26 @@
 
 #include "config.h"
 
-#define ANDROID_ABSTRACT "localabstract:scrcpy_" SCRCPY_SCID
-#define SCRCPY_CMD "CLASSPATH=" SCRCPY_REMOTE " app_process / com.genymobile.scrcpy.Server " SCRCPY_VER " scid=" SCRCPY_SCID " video=false audio=false control=true tunnel_forward=true send_device_meta=false send_dummy_byte=false cleanup=false"
+#define ANDROID_ABSTRACT "localabstract:clip_sync"
 
 enum {
-	MSG_CLIPBOARD,
-	MSG_ACK_CLIPBOARD,
-	MSG_SET_CLIPBOARD = 9
+	MSG_TEXT = 1,
+	MSG_IMAGE = 2
 };
 
 static volatile sig_atomic_t running = 1;
 static volatile sig_atomic_t sigchld;
 static pid_t pastepid = -1;
-static pid_t scrcpypid = -1;
+static pid_t bridgepid = -1;
 static uint64_t androidretry;
 static uint64_t lasthash;
 static uint64_t pasteretry;
 static int androidfd = -1;
 static int backoff = BACKOFF_INIT;
-static int scrcpypushed;
-static int scrcpytries;
 static int targetport = DEFAULT_PORT;
 static char targetip[64] = DEFAULT_HOST;
 static char *argv0 = "clip-sync";
-static char recvbuf[CLIP_MAX + 1];
+static char *recvbuf;
 
 static int
 min(int a, int b)
@@ -62,12 +58,14 @@ monoms(void)
 }
 
 static uint64_t
-fnv1a(const char *s, size_t len)
+fnv1a(uint8_t type, const char *s, size_t len)
 {
 	uint64_t h;
 	size_t i;
 
 	h = 14695981039346656037ULL;
+	h ^= type;
+	h *= 1099511628211ULL;
 	for (i = 0; i < len; i++) {
 		h ^= (uint8_t)s[i];
 		h *= 1099511628211ULL;
@@ -111,6 +109,26 @@ readexact(int fd, void *buf, size_t len)
 	return 0;
 }
 
+static ssize_t
+readlimited(int fd, char *buf, size_t cap)
+{
+	size_t len = 0;
+	ssize_t n;
+
+	while (len < cap) {
+		if ((n = read(fd, buf + len, cap - len)) < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			return -1;
+		if (!n)
+			return (ssize_t)len;
+		len += (size_t)n;
+	}
+	if (read(fd, &n, 1) > 0)
+		return -1;
+	return (ssize_t)len;
+}
+
 static pid_t
 spawn(char *const argv[])
 {
@@ -145,6 +163,39 @@ runcmd(char *const argv[])
 	return (WIFEXITED(status) && !WEXITSTATUS(status)) ? 0 : -1;
 }
 
+static ssize_t
+capturecmd(char *const argv[], char *buf, size_t cap)
+{
+	int p[2], status;
+	pid_t pid;
+	ssize_t len;
+
+	if (pipe2(p, O_CLOEXEC) < 0)
+		return -1;
+	if ((pid = fork()) < 0) {
+		close(p[0]);
+		close(p[1]);
+		return -1;
+	}
+	if (!pid) {
+		signal(SIGPIPE, SIG_DFL);
+		dup2(p[1], 1);
+		close(p[0]);
+		close(p[1]);
+		execvp(argv[0], argv);
+		_exit(127);
+	}
+	close(p[1]);
+	len = readlimited(p[0], buf, cap);
+	close(p[0]);
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			return -1;
+	if (!WIFEXITED(status) || WEXITSTATUS(status))
+		return -1;
+	return len;
+}
+
 static void
 killwait(pid_t *pid)
 {
@@ -176,8 +227,7 @@ disconnectandroid(void)
 		close(androidfd);
 		androidfd = -1;
 	}
-	killwait(&scrcpypid);
-	scrcpytries = 0;
+	killwait(&bridgepid);
 	lasthash = 0;
 	androidretry = monoms() + (uint64_t)backoff;
 	backoff = min(backoff * 2, BACKOFF_MAX);
@@ -192,8 +242,8 @@ reapchildren(void)
 		if (ch == pastepid) {
 			pastepid = -1;
 			pasteretry = monoms() + BACKOFF_INIT;
-		} else if (ch == scrcpypid) {
-			scrcpypid = -1;
+		} else if (ch == bridgepid) {
+			bridgepid = -1;
 			disconnectandroid();
 		}
 	}
@@ -211,28 +261,17 @@ sighandler(int sig)
 static void
 startpaste(void)
 {
-	char *args[7];
+	char *args[5];
 
 	if (pastepid > 0)
 		return;
 	args[0] = "wl-paste";
-	args[1] = "-t";
-	args[2] = "text";
-	args[3] = "-w";
-	args[4] = argv0;
-	args[5] = "-p";
-	args[6] = NULL;
+	args[1] = "-w";
+	args[2] = argv0;
+	args[3] = "-W";
+	args[4] = NULL;
 	if ((pastepid = spawn(args)) < 0)
 		pasteretry = monoms() + BACKOFF_INIT;
-}
-
-static void
-spawnscrcpy(void)
-{
-	char *args[] = { "adb", "shell", SCRCPY_CMD, NULL };
-
-	killwait(&scrcpypid);
-	scrcpypid = spawn(args);
 }
 
 static int
@@ -291,85 +330,74 @@ connectandroid(void)
 	struct timeval tv;
 	struct pollfd pfd;
 	char *fwdargs[] = { "adb", "forward", ANDROID_FORWARD, ANDROID_ABSTRACT, NULL };
-	char *pushargs[] = { "adb", "push", SCRCPY_LOCAL, SCRCPY_REMOTE, NULL };
+	char *bridgeargs[] = { "adb", "shell", BRIDGE_CMD, NULL };
 	char b;
-	int s;
+	int s, tries;
 
-	if (scrcpypid <= 0) {
+	if (bridgepid <= 0) {
 		if (ensureadb() < 0) {
 			disconnectandroid();
 			return -1;
 		}
-		if (!scrcpypushed && runcmd(pushargs) < 0) {
-			disconnectandroid();
-			return -1;
-		}
-		scrcpypushed = 1;
 		runcmd(fwdargs);
-		spawnscrcpy();
-		if (scrcpypid < 0) {
+		if ((bridgepid = spawn(bridgeargs)) < 0) {
 			disconnectandroid();
 			return -1;
 		}
-		scrcpytries = 0;
-		androidretry = monoms() + 100;
+		androidretry = monoms() + 150;
 		return -1;
 	}
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
 	addr.sin_port = htons(ANDROID_PORT);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if ((s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0) {
-		androidretry = monoms() + 100;
-		return -1;
+	for (tries = 0; tries < CONNECT_RETRIES; tries++) {
+		if ((s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
+			break;
+		if (!connect(s, (struct sockaddr *)&addr, sizeof(addr))) {
+			pfd.fd = s;
+			pfd.events = POLLIN;
+			if (poll(&pfd, 1, HANDSHAKE_TIMEOUT) > 0 && recv(s, &b, 1, MSG_PEEK) <= 0) {
+				close(s);
+				poll(NULL, 0, 100);
+				continue;
+			}
+			tv.tv_sec = SOCKET_TIMEOUT;
+			tv.tv_usec = 0;
+			setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+			setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+			androidfd = s;
+			backoff = BACKOFF_INIT;
+			androidretry = 0;
+			return 0;
+		}
+		close(s);
+		break;
 	}
-	if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0)
-		goto close_retry;
-	pfd.fd = s;
-	pfd.events = POLLIN;
-	if (poll(&pfd, 1, HANDSHAKE_TIMEOUT) > 0 && recv(s, &b, 1, MSG_PEEK) <= 0)
-		goto close_retry;
-	tv.tv_sec = SOCKET_TIMEOUT;
-	tv.tv_usec = 0;
-	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	androidfd = s;
-	backoff = BACKOFF_INIT;
-	androidretry = 0;
-	scrcpytries = 0;
-	return 0;
-close_retry:
-	close(s);
-	if (++scrcpytries >= CONNECT_RETRIES) {
-		scrcpypushed = 0;
-		disconnectandroid();
-		return -1;
-	}
-	androidretry = monoms() + 100;
+	disconnectandroid();
 	return -1;
 }
 
 static int
-sendandroid(const char *text, size_t len)
+sendframe(int fd, uint8_t type, const char *data, size_t len)
 {
-	uint8_t hdr[14];
+	uint8_t hdr[5];
 	uint32_t nlen;
 
-	if (androidfd < 0 || !len)
+	if (fd < 0 || !len || len > CLIP_MAX)
 		return 0;
-	memset(hdr, 0, sizeof(hdr));
-	hdr[0] = MSG_SET_CLIPBOARD;
+	hdr[0] = type;
 	nlen = htonl((uint32_t)len);
-	memcpy(hdr + 10, &nlen, sizeof(nlen));
-	if (writeall(androidfd, hdr, sizeof(hdr)) < 0)
+	memcpy(hdr + 1, &nlen, sizeof(nlen));
+	if (writeall(fd, hdr, sizeof(hdr)) < 0)
 		return -1;
-	if (writeall(androidfd, text, len) < 0)
+	if (writeall(fd, data, len) < 0)
 		return -1;
 	return 0;
 }
 
 static void
-wlcopy(const char *data, size_t len)
+wlcopy(uint8_t type, const char *data, size_t len)
 {
 	int p[2];
 	pid_t pid;
@@ -379,7 +407,12 @@ wlcopy(const char *data, size_t len)
 	if (!(pid = fork())) {
 		signal(SIGPIPE, SIG_DFL);
 		dup2(p[0], 0);
-		execlp("wl-copy", "wl-copy", (char *)NULL);
+		close(p[0]);
+		close(p[1]);
+		if (type == MSG_IMAGE)
+			execlp("wl-copy", "wl-copy", "-t", "image/png", (char *)NULL);
+		else
+			execlp("wl-copy", "wl-copy", (char *)NULL);
 		_exit(127);
 	}
 	close(p[0]);
@@ -393,8 +426,8 @@ handlepush(int srvfd)
 {
 	struct timeval tv;
 	uint64_t h;
-	size_t len;
-	ssize_t n;
+	uint32_t netlen, len;
+	uint8_t type;
 	int cfd;
 
 	if ((cfd = accept4(srvfd, NULL, NULL, SOCK_CLOEXEC)) < 0)
@@ -402,21 +435,24 @@ handlepush(int srvfd)
 	tv.tv_sec = PUSH_TIMEOUT;
 	tv.tv_usec = 0;
 	setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	len = 0;
-	while (len < sizeof(recvbuf)) {
-		if ((n = read(cfd, recvbuf + len, sizeof(recvbuf) - len)) < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			break;
-		len += (size_t)n;
+	if (readexact(cfd, &type, sizeof(type)) < 0 || readexact(cfd, &netlen, sizeof(netlen)) < 0) {
+		close(cfd);
+		return;
+	}
+	len = ntohl(netlen);
+	if ((type != MSG_TEXT && type != MSG_IMAGE) || !len || len > CLIP_MAX) {
+		close(cfd);
+		return;
+	}
+	if (readexact(cfd, recvbuf, len) < 0) {
+		close(cfd);
+		return;
 	}
 	close(cfd);
-	if (!len || len > CLIP_MAX)
-		return;
-	h = fnv1a(recvbuf, len);
+	h = fnv1a(type, recvbuf, len);
 	if (h == lasthash || androidfd < 0)
 		return;
-	if (sendandroid(recvbuf, len) < 0)
+	if (sendframe(androidfd, type, recvbuf, len) < 0)
 		disconnectandroid();
 	else
 		lasthash = h;
@@ -425,33 +461,25 @@ handlepush(int srvfd)
 static void
 handleandroid(void)
 {
-	uint64_t ack, h;
+	uint64_t h;
 	uint32_t netlen, rlen;
 	uint8_t type;
 
 	if (readexact(androidfd, &type, sizeof(type)) < 0)
 		goto disconnect;
-	switch (type) {
-	case MSG_CLIPBOARD:
-		if (readexact(androidfd, &netlen, sizeof(netlen)) < 0)
-			goto disconnect;
-		rlen = ntohl(netlen);
-		if (rlen > CLIP_MAX)
-			goto disconnect;
-		if (readexact(androidfd, recvbuf, rlen) < 0)
-			goto disconnect;
-		h = fnv1a(recvbuf, rlen);
-		if (h != lasthash) {
-			lasthash = h;
-			wlcopy(recvbuf, rlen);
-		}
-		break;
-	case MSG_ACK_CLIPBOARD:
-		if (readexact(androidfd, &ack, sizeof(ack)) < 0)
-			goto disconnect;
-		break;
-	default:
+	if (type != MSG_TEXT && type != MSG_IMAGE)
 		goto disconnect;
+	if (readexact(androidfd, &netlen, sizeof(netlen)) < 0)
+		goto disconnect;
+	rlen = ntohl(netlen);
+	if (!rlen || rlen > CLIP_MAX)
+		goto disconnect;
+	if (readexact(androidfd, recvbuf, rlen) < 0)
+		goto disconnect;
+	h = fnv1a(type, recvbuf, rlen);
+	if (h != lasthash) {
+		lasthash = h;
+		wlcopy(type, recvbuf, rlen);
 	}
 	return;
 disconnect:
@@ -466,6 +494,9 @@ rundaemon(const char *sockpath)
 	struct pollfd fds[2];
 	uint64_t now;
 	int nfds, srvfd, t, timeout;
+
+	if (!(recvbuf = malloc(CLIP_MAX)))
+		err(1, "malloc");
 
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = SIG_IGN;
@@ -544,17 +575,18 @@ rundaemon(const char *sockpath)
 	disconnectandroid();
 	close(srvfd);
 	unlink(sockpath);
+	free(recvbuf);
 	return 0;
 }
 
 static int
-runpush(const char *sockpath)
+sendlocal(const char *sockpath, uint8_t type, const char *data, size_t len)
 {
 	struct sockaddr_un addr;
-	char buf[8192];
-	ssize_t n;
-	int fd, ret = 0;
+	int fd, ret;
 
+	if (!len || len > CLIP_MAX)
+		return 0;
 	if ((fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
 		return -1;
 	memset(&addr, 0, sizeof(addr));
@@ -564,27 +596,114 @@ runpush(const char *sockpath)
 		close(fd);
 		return -1;
 	}
-	for (;;) {
-		if ((n = read(0, buf, sizeof(buf))) < 0 && errno == EINTR)
-			continue;
-		if (n <= 0) {
-			if (n < 0)
-				ret = -1;
-			break;
-		}
-		if (writeall(fd, buf, (size_t)n) < 0) {
-			ret = -1;
-			break;
-		}
-	}
+	ret = sendframe(fd, type, data, len);
 	close(fd);
+	return ret;
+}
+
+static int
+runpush(const char *sockpath, uint8_t type)
+{
+	char *buf;
+	ssize_t len;
+	int ret;
+
+	if (!(buf = malloc(CLIP_MAX)))
+		return -1;
+	len = readlimited(0, buf, CLIP_MAX);
+	if (len <= 0) {
+		free(buf);
+		return (len < 0) ? -1 : 0;
+	}
+	ret = sendlocal(sockpath, type, buf, (size_t)len);
+	free(buf);
+	return ret;
+}
+
+static int
+hasline(const char *buf, const char *target)
+{
+	const char *p, *nl;
+	size_t tlen, llen;
+
+	tlen = strlen(target);
+	for (p = buf; *p; p = *nl ? nl + 1 : nl) {
+		nl = strchr(p, '\n');
+		if (!nl)
+			nl = p + strlen(p);
+		llen = (size_t)(nl - p);
+		if (llen == tlen && !memcmp(p, target, tlen))
+			return 1;
+	}
+	return 0;
+}
+
+static int
+hastextmime(const char *buf)
+{
+	const char *p, *nl;
+	size_t llen;
+
+	for (p = buf; *p; p = *nl ? nl + 1 : nl) {
+		nl = strchr(p, '\n');
+		if (!nl)
+			nl = p + strlen(p);
+		llen = (size_t)(nl - p);
+		if (llen >= 5 && !memcmp(p, "text/", 5))
+			return 1;
+		if ((llen == 11 && !memcmp(p, "UTF8_STRING", 11)) ||
+		    (llen == 6 && !memcmp(p, "STRING", 6)) ||
+		    (llen == 4 && !memcmp(p, "TEXT", 4)))
+			return 1;
+	}
+	return 0;
+}
+
+static int
+runwatch(const char *sockpath)
+{
+	char mimes[4096];
+	char *listargs[] = { "wl-paste", "-l", NULL };
+	char *pasteargs[] = { "wl-paste", "-n", "-t", NULL, NULL };
+	char *buf;
+	ssize_t len;
+	uint8_t type;
+	int devnull, ret;
+
+	if ((devnull = open("/dev/null", O_RDONLY)) >= 0) {
+		dup2(devnull, 0);
+		if (devnull > 0)
+			close(devnull);
+	}
+	len = capturecmd(listargs, mimes, sizeof(mimes) - 1);
+	if (len <= 0)
+		return 0;
+	mimes[len] = '\0';
+	if (hasline(mimes, "image/png")) {
+		type = MSG_IMAGE;
+		pasteargs[3] = "image/png";
+	} else if (hastextmime(mimes)) {
+		type = MSG_TEXT;
+		pasteargs[3] = "text";
+	} else {
+		return 0;
+	}
+	if (!(buf = malloc(CLIP_MAX)))
+		return -1;
+	len = capturecmd(pasteargs, buf, CLIP_MAX);
+	if (len <= 0) {
+		free(buf);
+		return 0;
+	}
+	ret = sendlocal(sockpath, type, buf, (size_t)len);
+	free(buf);
 	return ret;
 }
 
 static void
 usage(void)
 {
-	fprintf(stderr, "usage: %s [-p] [-v] [ip[:port]]\n", argv0);
+	fprintf(stderr, "usage: %s [-p [-i]] [-W] [-v] [ip[:port]]\n", argv0);
 	exit(1);
 }
 
@@ -615,14 +734,21 @@ main(int argc, char *argv[])
 {
 	const char *runtimedir;
 	char sockpath[sizeof(((struct sockaddr_un *)0)->sun_path)];
-	int ch, n, push = 0;
+	int ch, n, push = 0, watch = 0;
+	uint8_t pushtype = MSG_TEXT;
 
 	if (argc && argv[0])
 		argv0 = argv[0];
-	while ((ch = getopt(argc, argv, "pv")) >= 0) {
+	while ((ch = getopt(argc, argv, "piWv")) >= 0) {
 		switch (ch) {
 		case 'p':
 			push = 1;
+			break;
+		case 'i':
+			pushtype = MSG_IMAGE;
+			break;
+		case 'W':
+			watch = 1;
 			break;
 		case 'v':
 			puts("clip-sync-" VERSION);
@@ -643,9 +769,14 @@ main(int argc, char *argv[])
 		errx(1, "socket path too long");
 
 	if (push) {
+		if (argc || watch)
+			usage();
+		return (runpush(sockpath, pushtype) < 0) ? 1 : 0;
+	}
+	if (watch) {
 		if (argc)
 			usage();
-		return (runpush(sockpath) < 0) ? 1 : 0;
+		return (runwatch(sockpath) < 0) ? 1 : 0;
 	}
 	if (argc > 1)
 		usage();

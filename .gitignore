@@ -1,3 +1,6 @@
 clip-sync
 *.o
 config.h
+android/build/
+android/clip-sync.apk
+android/clip-sync.apk.idsig
