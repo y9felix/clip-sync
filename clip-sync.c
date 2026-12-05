@@ -157,9 +157,10 @@ runcmd(char *const argv[])
 
 	if ((pid = spawn(argv)) < 0)
 		return -1;
-	while (waitpid(pid, &status, 0) < 0)
+	while (waitpid(pid, &status, 0) < 0) {
 		if (errno != EINTR)
 			return -1;
+	}
 	return (WIFEXITED(status) && !WEXITSTATUS(status)) ? 0 : -1;
 }
 
@@ -188,9 +189,10 @@ capturecmd(char *const argv[], char *buf, size_t cap)
 	close(p[1]);
 	len = readlimited(p[0], buf, cap);
 	close(p[0]);
-	while (waitpid(pid, &status, 0) < 0)
+	while (waitpid(pid, &status, 0) < 0) {
 		if (errno != EINTR)
 			return -1;
+	}
 	if (!WIFEXITED(status) || WEXITSTATUS(status))
 		return -1;
 	return len;
@@ -214,9 +216,10 @@ killwait(pid_t *pid)
 		poll(NULL, 0, 10);
 	}
 	kill(*pid, SIGKILL);
-	while (waitpid(*pid, NULL, 0) < 0)
+	while (waitpid(*pid, NULL, 0) < 0) {
 		if (errno != EINTR)
 			break;
+	}
 	*pid = -1;
 }
 
@@ -324,15 +327,43 @@ ensureadb(void)
 }
 
 static int
+dialandroid(const struct sockaddr_in *addr)
+{
+	struct timeval tv;
+	struct pollfd pfd;
+	char b;
+	int s;
+
+	if ((s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
+		return -1;
+	if (connect(s, (const struct sockaddr *)addr, sizeof(*addr)) < 0) {
+		close(s);
+		return -1;
+	}
+	pfd.fd = s;
+	pfd.events = POLLIN;
+	if (poll(&pfd, 1, HANDSHAKE_TIMEOUT) > 0 && recv(s, &b, 1, MSG_PEEK) <= 0) {
+		close(s);
+		poll(NULL, 0, 100);
+		return 1;
+	}
+	tv.tv_sec = SOCKET_TIMEOUT;
+	tv.tv_usec = 0;
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	androidfd = s;
+	backoff = BACKOFF_INIT;
+	androidretry = 0;
+	return 0;
+}
+
+static int
 connectandroid(void)
 {
 	struct sockaddr_in addr;
-	struct timeval tv;
-	struct pollfd pfd;
 	char *fwdargs[] = { "adb", "forward", ANDROID_FORWARD, ANDROID_ABSTRACT, NULL };
 	char *bridgeargs[] = { "adb", "shell", BRIDGE_CMD, NULL };
-	char b;
-	int s, tries;
+	int tries, rc;
 
 	if (bridgepid <= 0) {
 		if (ensureadb() < 0) {
@@ -352,27 +383,11 @@ connectandroid(void)
 	addr.sin_port = htons(ANDROID_PORT);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	for (tries = 0; tries < CONNECT_RETRIES; tries++) {
-		if ((s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
-			break;
-		if (!connect(s, (struct sockaddr *)&addr, sizeof(addr))) {
-			pfd.fd = s;
-			pfd.events = POLLIN;
-			if (poll(&pfd, 1, HANDSHAKE_TIMEOUT) > 0 && recv(s, &b, 1, MSG_PEEK) <= 0) {
-				close(s);
-				poll(NULL, 0, 100);
-				continue;
-			}
-			tv.tv_sec = SOCKET_TIMEOUT;
-			tv.tv_usec = 0;
-			setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-			setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-			androidfd = s;
-			backoff = BACKOFF_INIT;
-			androidretry = 0;
+		rc = dialandroid(&addr);
+		if (rc == 0)
 			return 0;
-		}
-		close(s);
-		break;
+		if (rc < 0)
+			break;
 	}
 	disconnectandroid();
 	return -1;
@@ -487,13 +502,68 @@ disconnect:
 }
 
 static int
+calctimeout(uint64_t now)
+{
+	int t, timeout;
+
+	timeout = -1;
+	if (androidfd < 0)
+		timeout = (now >= androidretry) ? 0 : (int)(androidretry - now);
+	if (pastepid < 0) {
+		t = (now >= pasteretry) ? 0 : (int)(pasteretry - now);
+		timeout = (timeout < 0) ? t : min(timeout, t);
+	}
+	return timeout;
+}
+
+static int
+daemonstep(int srvfd)
+{
+	struct pollfd fds[2];
+	uint64_t now;
+	int nfds, timeout;
+
+	if (sigchld) {
+		sigchld = 0;
+		reapchildren();
+	}
+	if (!running)
+		return 0;
+
+	now = monoms();
+	if (pastepid < 0 && now >= pasteretry)
+		startpaste();
+	if (androidfd < 0 && now >= androidretry) {
+		connectandroid();
+		now = monoms();
+	}
+
+	fds[0].fd = srvfd;
+	fds[0].events = POLLIN;
+	nfds = 1;
+	if (androidfd >= 0) {
+		fds[1].fd = androidfd;
+		fds[1].events = POLLIN;
+		nfds = 2;
+	}
+
+	timeout = calctimeout(now);
+	if (poll(fds, nfds, timeout) < 0)
+		return (errno == EINTR) ? 1 : 0;
+
+	if (fds[0].revents & POLLIN)
+		handlepush(srvfd);
+	if (androidfd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)))
+		handleandroid();
+	return 1;
+}
+
+static int
 rundaemon(const char *sockpath)
 {
 	struct sigaction sa;
 	struct sockaddr_un saddr;
-	struct pollfd fds[2];
-	uint64_t now;
-	int nfds, srvfd, t, timeout;
+	int srvfd;
 
 	if (!(recvbuf = malloc(CLIP_MAX)))
 		err(1, "malloc");
@@ -525,51 +595,8 @@ rundaemon(const char *sockpath)
 	startpaste();
 	connectandroid();
 
-	fds[0].fd = srvfd;
-	fds[0].events = POLLIN;
-
-	for (;;) {
-		if (sigchld) {
-			sigchld = 0;
-			reapchildren();
-		}
-		if (!running)
-			break;
-
-		now = monoms();
-		if (pastepid < 0 && now >= pasteretry)
-			startpaste();
-		if (androidfd < 0 && now >= androidretry) {
-			connectandroid();
-			now = monoms();
-		}
-
-		nfds = 1;
-		if (androidfd >= 0) {
-			fds[1].fd = androidfd;
-			fds[1].events = POLLIN;
-			nfds = 2;
-		}
-
-		timeout = -1;
-		if (androidfd < 0)
-			timeout = (now >= androidretry) ? 0 : (int)(androidretry - now);
-		if (pastepid < 0) {
-			t = (now >= pasteretry) ? 0 : (int)(pasteretry - now);
-			timeout = (timeout < 0) ? t : min(timeout, t);
-		}
-
-		if (poll(fds, nfds, timeout) < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-
-		if (fds[0].revents & POLLIN)
-			handlepush(srvfd);
-		if (androidfd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)))
-			handleandroid();
-	}
+	while (daemonstep(srvfd))
+		continue;
 
 	killwait(&pastepid);
 	disconnectandroid();
@@ -623,7 +650,8 @@ runpush(const char *sockpath, uint8_t type)
 static int
 hasline(const char *buf, const char *target)
 {
-	const char *p, *nl;
+	const char *p;
+	const char *nl;
 	size_t tlen, llen;
 
 	tlen = strlen(target);
@@ -641,7 +669,8 @@ hasline(const char *buf, const char *target)
 static int
 hastextmime(const char *buf)
 {
-	const char *p, *nl;
+	const char *p;
+	const char *nl;
 	size_t llen;
 
 	for (p = buf; *p; p = *nl ? nl + 1 : nl) {
@@ -710,7 +739,8 @@ usage(void)
 static void
 parseaddr(char *arg)
 {
-	char *colon, *end;
+	char *colon;
+	char *end;
 	long val;
 	int n;
 
@@ -739,20 +769,20 @@ main(int argc, char *argv[])
 
 	if (argc && argv[0])
 		argv0 = argv[0];
-	while ((ch = getopt(argc, argv, "piWv")) >= 0) {
+	while ((ch = getopt(argc, argv, "ipvW")) >= 0) {
 		switch (ch) {
-		case 'p':
-			push = 1;
-			break;
 		case 'i':
 			pushtype = MSG_IMAGE;
 			break;
-		case 'W':
-			watch = 1;
+		case 'p':
+			push = 1;
 			break;
 		case 'v':
 			puts("clip-sync-" VERSION);
 			return 0;
+		case 'W':
+			watch = 1;
+			break;
 		default:
 			usage();
 		}
