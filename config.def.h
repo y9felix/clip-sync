@@ -2,7 +2,6 @@
 #define DEFAULT_HOST      "192.168.0.123"
 #define DEFAULT_PORT      5555
 #define ANDROID_PORT      28888
-#define ANDROID_FORWARD   "tcp:28888"
 #define SOCK_NAME         "clip-sync.sock"
 #define FALLBACK_SOCK     "/tmp/clip-sync-%u.sock"
 #define BRIDGE_PKG        "com.felix.clipsync"

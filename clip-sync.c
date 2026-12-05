@@ -28,19 +28,24 @@ enum {
 	MSG_IMAGE = 2
 };
 
+struct daemon {
+	const char *argv0;
+	const char *sock_path;
+	char *buf;
+	uint64_t last_hash;
+	uint64_t android_retry;
+	uint64_t paste_retry;
+	pid_t paste_pid;
+	pid_t bridge_pid;
+	int srv_fd;
+	int android_fd;
+	int port;
+	int backoff;
+	char ip[64];
+};
+
 static volatile sig_atomic_t running = 1;
 static volatile sig_atomic_t sigchld;
-static pid_t pastepid = -1;
-static pid_t bridgepid = -1;
-static uint64_t androidretry;
-static uint64_t lasthash;
-static uint64_t pasteretry;
-static int androidfd = -1;
-static int backoff = BACKOFF_INIT;
-static int targetport = DEFAULT_PORT;
-static char targetip[64] = DEFAULT_HOST;
-static char *argv0 = "clip-sync";
-static char *recvbuf;
 
 static int
 min(int a, int b)
@@ -74,7 +79,7 @@ fnv1a(uint8_t type, const char *s, size_t len)
 }
 
 static int
-writeall(int fd, const void *buf, size_t len)
+write_all(int fd, const void *buf, size_t len)
 {
 	const char *p;
 	ssize_t n;
@@ -92,7 +97,7 @@ writeall(int fd, const void *buf, size_t len)
 }
 
 static int
-readexact(int fd, void *buf, size_t len)
+read_exact(int fd, void *buf, size_t len)
 {
 	char *p;
 	ssize_t n;
@@ -110,10 +115,11 @@ readexact(int fd, void *buf, size_t len)
 }
 
 static ssize_t
-readlimited(int fd, char *buf, size_t cap)
+read_limited(int fd, char *buf, size_t cap)
 {
 	size_t len = 0;
 	ssize_t n;
+	char extra;
 
 	while (len < cap) {
 		if ((n = read(fd, buf + len, cap - len)) < 0 && errno == EINTR)
@@ -124,9 +130,48 @@ readlimited(int fd, char *buf, size_t cap)
 			return (ssize_t)len;
 		len += (size_t)n;
 	}
-	if (read(fd, &n, 1) > 0)
+	while ((n = read(fd, &extra, 1)) < 0 && errno == EINTR)
+		continue;
+	return n ? -1 : (ssize_t)len;
+}
+
+static int
+send_frame(int fd, uint8_t type, const char *data, size_t len)
+{
+	uint8_t hdr[5];
+	uint32_t netlen;
+
+	if (fd < 0 || !len || len > CLIP_MAX)
+		return 0;
+	hdr[0] = type;
+	netlen = htonl((uint32_t)len);
+	memcpy(hdr + 1, &netlen, sizeof(netlen));
+	if (write_all(fd, hdr, sizeof(hdr)) < 0)
 		return -1;
-	return (ssize_t)len;
+	if (write_all(fd, data, len) < 0)
+		return -1;
+	return 0;
+}
+
+static int
+recv_frame(int fd, uint8_t *type, char *buf, size_t *len)
+{
+	uint8_t hdr[5];
+	uint32_t netlen, flen;
+
+	if (read_exact(fd, hdr, sizeof(hdr)) < 0)
+		return -1;
+	if (hdr[0] != MSG_TEXT && hdr[0] != MSG_IMAGE)
+		return -1;
+	memcpy(&netlen, hdr + 1, sizeof(netlen));
+	flen = ntohl(netlen);
+	if (!flen || flen > CLIP_MAX)
+		return -1;
+	if (read_exact(fd, buf, flen) < 0)
+		return -1;
+	*type = hdr[0];
+	*len = flen;
+	return 0;
 }
 
 static pid_t
@@ -150,7 +195,7 @@ spawn(char *const argv[])
 }
 
 static int
-runcmd(char *const argv[])
+run_cmd(char *const argv[])
 {
 	int status;
 	pid_t pid;
@@ -165,7 +210,7 @@ runcmd(char *const argv[])
 }
 
 static ssize_t
-capturecmd(char *const argv[], char *buf, size_t cap)
+capture_cmd(char *const argv[], char *buf, size_t cap)
 {
 	int p[2], status;
 	pid_t pid;
@@ -187,7 +232,7 @@ capturecmd(char *const argv[], char *buf, size_t cap)
 		_exit(127);
 	}
 	close(p[1]);
-	len = readlimited(p[0], buf, cap);
+	len = read_limited(p[0], buf, cap);
 	close(p[0]);
 	while (waitpid(pid, &status, 0) < 0) {
 		if (errno != EINTR)
@@ -199,7 +244,7 @@ capturecmd(char *const argv[], char *buf, size_t cap)
 }
 
 static void
-killwait(pid_t *pid)
+kill_wait(pid_t *pid)
 {
 	pid_t ch;
 	int i;
@@ -224,36 +269,7 @@ killwait(pid_t *pid)
 }
 
 static void
-disconnectandroid(void)
-{
-	if (androidfd >= 0) {
-		close(androidfd);
-		androidfd = -1;
-	}
-	killwait(&bridgepid);
-	lasthash = 0;
-	androidretry = monoms() + (uint64_t)backoff;
-	backoff = min(backoff * 2, BACKOFF_MAX);
-}
-
-static void
-reapchildren(void)
-{
-	pid_t ch;
-
-	while ((ch = waitpid(-1, NULL, WNOHANG)) > 0) {
-		if (ch == pastepid) {
-			pastepid = -1;
-			pasteretry = monoms() + BACKOFF_INIT;
-		} else if (ch == bridgepid) {
-			bridgepid = -1;
-			disconnectandroid();
-		}
-	}
-}
-
-static void
-sighandler(int sig)
+on_signal(int sig)
 {
 	if (sig == SIGCHLD)
 		sigchld = 1;
@@ -262,28 +278,58 @@ sighandler(int sig)
 }
 
 static void
-startpaste(void)
+disconnect_android(struct daemon *d)
+{
+	if (d->android_fd >= 0) {
+		close(d->android_fd);
+		d->android_fd = -1;
+	}
+	kill_wait(&d->bridge_pid);
+	d->last_hash = 0;
+	d->android_retry = monoms() + (uint64_t)d->backoff;
+	d->backoff = min(d->backoff * 2, BACKOFF_MAX);
+}
+
+static void
+reap_children(struct daemon *d)
+{
+	pid_t ch;
+
+	while ((ch = waitpid(-1, NULL, WNOHANG)) > 0) {
+		if (ch == d->paste_pid) {
+			d->paste_pid = -1;
+			d->paste_retry = monoms() + BACKOFF_INIT;
+		} else if (ch == d->bridge_pid) {
+			d->bridge_pid = -1;
+			disconnect_android(d);
+		}
+	}
+}
+
+static void
+start_paste(struct daemon *d)
 {
 	char *args[5];
 
-	if (pastepid > 0)
+	if (d->paste_pid > 0)
 		return;
 	args[0] = "wl-paste";
 	args[1] = "-w";
-	args[2] = argv0;
+	args[2] = (char *)d->argv0;
 	args[3] = "-W";
 	args[4] = NULL;
-	if ((pastepid = spawn(args)) < 0)
-		pasteretry = monoms() + BACKOFF_INIT;
+	if ((d->paste_pid = spawn(args)) < 0)
+		d->paste_retry = monoms() + BACKOFF_INIT;
 }
 
 static int
-probedevice(const char *ip, int port)
+probe_device(const char *ip, int port)
 {
 	struct sockaddr_in addr;
 	struct pollfd pfd;
 	socklen_t len;
-	int err, fd, ret = -1;
+	int soerr, fd, r;
+	int ret = -1;
 
 	if ((fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) < 0)
 		return -1;
@@ -292,127 +338,122 @@ probedevice(const char *ip, int port)
 	addr.sin_port = htons((uint16_t)port);
 	if (inet_pton(AF_INET, ip, &addr.sin_addr) <= 0)
 		goto close_fd;
-	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-		if (errno != EINPROGRESS)
-			goto close_fd;
-		pfd.fd = fd;
-		pfd.events = POLLOUT;
-		err = 0;
-		len = sizeof(err);
-		if (poll(&pfd, 1, PROBE_TIMEOUT) <= 0)
-			goto close_fd;
-		if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0 || err)
-			goto close_fd;
+	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+		ret = 0;
+		goto close_fd;
 	}
-	ret = 0;
+	if (errno != EINPROGRESS)
+		goto close_fd;
+	pfd.fd = fd;
+	pfd.events = POLLOUT;
+	while ((r = poll(&pfd, 1, PROBE_TIMEOUT)) < 0 && errno == EINTR)
+		continue;
+	if (r <= 0)
+		goto close_fd;
+	len = sizeof(soerr);
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len) == 0 && !soerr)
+		ret = 0;
 close_fd:
 	close(fd);
 	return ret;
 }
 
 static int
-ensureadb(void)
+start_bridge(struct daemon *d)
 {
 	char spec[80];
-	char *args[4];
+	char fwd[32];
+	char *conn_args[4];
+	char *fwd_args[5];
+	char *bridge_args[4];
 
-	if (probedevice(targetip, targetport) < 0)
+	if (probe_device(d->ip, d->port) < 0)
 		return -1;
-	snprintf(spec, sizeof(spec), "%s:%d", targetip, targetport);
-	args[0] = "adb";
-	args[1] = "connect";
-	args[2] = spec;
-	args[3] = NULL;
-	return runcmd(args);
-}
-
-static int
-dialandroid(const struct sockaddr_in *addr)
-{
-	struct timeval tv;
-	struct pollfd pfd;
-	char b;
-	int s;
-
-	if ((s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
+	snprintf(spec, sizeof(spec), "%s:%d", d->ip, d->port);
+	conn_args[0] = "adb";
+	conn_args[1] = "connect";
+	conn_args[2] = spec;
+	conn_args[3] = NULL;
+	if (run_cmd(conn_args) < 0)
 		return -1;
-	if (connect(s, (const struct sockaddr *)addr, sizeof(*addr)) < 0) {
-		close(s);
+	snprintf(fwd, sizeof(fwd), "tcp:%d", ANDROID_PORT);
+	fwd_args[0] = "adb";
+	fwd_args[1] = "forward";
+	fwd_args[2] = fwd;
+	fwd_args[3] = ANDROID_ABSTRACT;
+	fwd_args[4] = NULL;
+	if (run_cmd(fwd_args) < 0)
 		return -1;
-	}
-	pfd.fd = s;
-	pfd.events = POLLIN;
-	if (poll(&pfd, 1, HANDSHAKE_TIMEOUT) > 0 && recv(s, &b, 1, MSG_PEEK) <= 0) {
-		close(s);
-		poll(NULL, 0, 100);
-		return 1;
-	}
-	tv.tv_sec = SOCKET_TIMEOUT;
-	tv.tv_usec = 0;
-	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-	androidfd = s;
-	backoff = BACKOFF_INIT;
-	androidretry = 0;
+	bridge_args[0] = "adb";
+	bridge_args[1] = "shell";
+	bridge_args[2] = BRIDGE_CMD;
+	bridge_args[3] = NULL;
+	if ((d->bridge_pid = spawn(bridge_args)) < 0)
+		return -1;
 	return 0;
 }
 
 static int
-connectandroid(void)
+dial_bridge(void)
 {
 	struct sockaddr_in addr;
-	char *fwdargs[] = { "adb", "forward", ANDROID_FORWARD, ANDROID_ABSTRACT, NULL };
-	char *bridgeargs[] = { "adb", "shell", BRIDGE_CMD, NULL };
-	int tries, rc;
+	struct timeval tv;
+	struct pollfd pfd;
+	char b;
+	int i, s, r;
 
-	if (bridgepid <= 0) {
-		if (ensureadb() < 0) {
-			disconnectandroid();
-			return -1;
-		}
-		runcmd(fwdargs);
-		if ((bridgepid = spawn(bridgeargs)) < 0) {
-			disconnectandroid();
-			return -1;
-		}
-		androidretry = monoms() + 150;
-		return -1;
-	}
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
 	addr.sin_port = htons(ANDROID_PORT);
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	for (tries = 0; tries < CONNECT_RETRIES; tries++) {
-		rc = dialandroid(&addr);
-		if (rc == 0)
-			return 0;
-		if (rc < 0)
-			break;
+	for (i = 0; i < CONNECT_RETRIES; i++) {
+		if ((s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
+			return -1;
+		if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+			close(s);
+			return -1;
+		}
+		pfd.fd = s;
+		pfd.events = POLLIN;
+		while ((r = poll(&pfd, 1, HANDSHAKE_TIMEOUT)) < 0 && errno == EINTR)
+			continue;
+		if (r > 0 && recv(s, &b, 1, MSG_PEEK) <= 0) {
+			close(s);
+			poll(NULL, 0, 100);
+			continue;
+		}
+		tv.tv_sec = SOCKET_TIMEOUT;
+		tv.tv_usec = 0;
+		setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+		return s;
 	}
-	disconnectandroid();
 	return -1;
 }
 
-static int
-sendframe(int fd, uint8_t type, const char *data, size_t len)
+static void
+connect_android(struct daemon *d)
 {
-	uint8_t hdr[5];
-	uint32_t nlen;
+	int fd;
 
-	if (fd < 0 || !len || len > CLIP_MAX)
-		return 0;
-	hdr[0] = type;
-	nlen = htonl((uint32_t)len);
-	memcpy(hdr + 1, &nlen, sizeof(nlen));
-	if (writeall(fd, hdr, sizeof(hdr)) < 0)
-		return -1;
-	if (writeall(fd, data, len) < 0)
-		return -1;
-	return 0;
+	if (d->bridge_pid <= 0) {
+		if (start_bridge(d) < 0)
+			disconnect_android(d);
+		else
+			d->android_retry = monoms() + 150;
+		return;
+	}
+	if ((fd = dial_bridge()) < 0) {
+		disconnect_android(d);
+		return;
+	}
+	d->android_fd = fd;
+	d->backoff = BACKOFF_INIT;
+	d->android_retry = 0;
 }
 
 static void
-wlcopy(uint8_t type, const char *data, size_t len)
+wl_copy(uint8_t type, const char *data, size_t len)
 {
 	int p[2];
 	pid_t pid;
@@ -432,204 +473,182 @@ wlcopy(uint8_t type, const char *data, size_t len)
 	}
 	close(p[0]);
 	if (pid > 0)
-		writeall(p[1], data, len);
+		write_all(p[1], data, len);
 	close(p[1]);
 }
 
 static void
-handlepush(int srvfd)
+handle_push(struct daemon *d)
 {
 	struct timeval tv;
 	uint64_t h;
-	uint32_t netlen, len;
+	size_t len;
 	uint8_t type;
-	int cfd;
+	int cfd, ok;
 
-	if ((cfd = accept4(srvfd, NULL, NULL, SOCK_CLOEXEC)) < 0)
+	if ((cfd = accept4(d->srv_fd, NULL, NULL, SOCK_CLOEXEC)) < 0)
 		return;
 	tv.tv_sec = PUSH_TIMEOUT;
 	tv.tv_usec = 0;
 	setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	if (readexact(cfd, &type, sizeof(type)) < 0 || readexact(cfd, &netlen, sizeof(netlen)) < 0) {
-		close(cfd);
-		return;
-	}
-	len = ntohl(netlen);
-	if ((type != MSG_TEXT && type != MSG_IMAGE) || !len || len > CLIP_MAX) {
-		close(cfd);
-		return;
-	}
-	if (readexact(cfd, recvbuf, len) < 0) {
-		close(cfd);
-		return;
-	}
+	ok = recv_frame(cfd, &type, d->buf, &len);
 	close(cfd);
-	h = fnv1a(type, recvbuf, len);
-	if (h == lasthash || androidfd < 0)
+	if (ok < 0)
 		return;
-	if (sendframe(androidfd, type, recvbuf, len) < 0)
-		disconnectandroid();
+	h = fnv1a(type, d->buf, len);
+	if (h == d->last_hash || d->android_fd < 0)
+		return;
+	if (send_frame(d->android_fd, type, d->buf, len) < 0)
+		disconnect_android(d);
 	else
-		lasthash = h;
+		d->last_hash = h;
 }
 
 static void
-handleandroid(void)
+handle_android(struct daemon *d)
 {
 	uint64_t h;
-	uint32_t netlen, rlen;
+	size_t len;
 	uint8_t type;
 
-	if (readexact(androidfd, &type, sizeof(type)) < 0)
-		goto disconnect;
-	if (type != MSG_TEXT && type != MSG_IMAGE)
-		goto disconnect;
-	if (readexact(androidfd, &netlen, sizeof(netlen)) < 0)
-		goto disconnect;
-	rlen = ntohl(netlen);
-	if (!rlen || rlen > CLIP_MAX)
-		goto disconnect;
-	if (readexact(androidfd, recvbuf, rlen) < 0)
-		goto disconnect;
-	h = fnv1a(type, recvbuf, rlen);
-	if (h != lasthash) {
-		lasthash = h;
-		wlcopy(type, recvbuf, rlen);
+	if (recv_frame(d->android_fd, &type, d->buf, &len) < 0) {
+		disconnect_android(d);
+		return;
 	}
-	return;
-disconnect:
-	disconnectandroid();
+	h = fnv1a(type, d->buf, len);
+	if (h != d->last_hash) {
+		d->last_hash = h;
+		wl_copy(type, d->buf, len);
+	}
 }
 
 static int
-calctimeout(uint64_t now)
+next_timeout(const struct daemon *d, uint64_t now)
 {
-	int t, timeout;
+	int timeout = -1;
+	int t;
 
-	timeout = -1;
-	if (androidfd < 0)
-		timeout = (now >= androidretry) ? 0 : (int)(androidretry - now);
-	if (pastepid < 0) {
-		t = (now >= pasteretry) ? 0 : (int)(pasteretry - now);
+	if (d->android_fd < 0)
+		timeout = (now >= d->android_retry) ? 0 : (int)(d->android_retry - now);
+	if (d->paste_pid < 0) {
+		t = (now >= d->paste_retry) ? 0 : (int)(d->paste_retry - now);
 		timeout = (timeout < 0) ? t : min(timeout, t);
 	}
 	return timeout;
 }
 
 static int
-daemonstep(int srvfd)
+listen_sock(const char *path)
 {
-	struct pollfd fds[2];
-	uint64_t now;
-	int nfds, timeout;
+	struct sockaddr_un addr;
+	mode_t oldmask;
+	int fd;
 
-	if (sigchld) {
-		sigchld = 0;
-		reapchildren();
-	}
-	if (!running)
-		return 0;
-
-	now = monoms();
-	if (pastepid < 0 && now >= pasteretry)
-		startpaste();
-	if (androidfd < 0 && now >= androidretry) {
-		connectandroid();
-		now = monoms();
-	}
-
-	fds[0].fd = srvfd;
-	fds[0].events = POLLIN;
-	nfds = 1;
-	if (androidfd >= 0) {
-		fds[1].fd = androidfd;
-		fds[1].events = POLLIN;
-		nfds = 2;
-	}
-
-	timeout = calctimeout(now);
-	if (poll(fds, nfds, timeout) < 0)
-		return (errno == EINTR) ? 1 : 0;
-
-	if (fds[0].revents & POLLIN)
-		handlepush(srvfd);
-	if (androidfd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)))
-		handleandroid();
-	return 1;
+	unlink(path);
+	if ((fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) < 0)
+		err(1, "socket");
+	memset(&addr, 0, sizeof(addr));
+	addr.sun_family = AF_UNIX;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	oldmask = umask(0077);
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+		err(1, "bind");
+	umask(oldmask);
+	if (listen(fd, LISTEN_BACKLOG) < 0)
+		err(1, "listen");
+	return fd;
 }
 
-static int
-rundaemon(const char *sockpath)
+static void
+setup_signals(void)
 {
 	struct sigaction sa;
-	struct sockaddr_un saddr;
-	int srvfd;
-
-	if (!(recvbuf = malloc(CLIP_MAX)))
-		err(1, "malloc");
 
 	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = SIG_IGN;
-	sigaction(SIGPIPE, &sa, NULL);
-
-	umask(0077);
-
-	sa.sa_handler = sighandler;
+	sa.sa_handler = on_signal;
 	sigaction(SIGCHLD, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGHUP, &sa, NULL);
+}
 
-	unlink(sockpath);
-	if ((srvfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)) < 0)
-		err(1, "socket");
-	memset(&saddr, 0, sizeof(saddr));
-	saddr.sun_family = AF_UNIX;
-	snprintf(saddr.sun_path, sizeof(saddr.sun_path), "%s", sockpath);
-	if (bind(srvfd, (struct sockaddr *)&saddr, sizeof(saddr)) < 0)
-		err(1, "bind");
-	if (listen(srvfd, LISTEN_BACKLOG) < 0)
-		err(1, "listen");
+static int
+run_daemon(struct daemon *d)
+{
+	struct pollfd fds[2];
+	uint64_t now;
+	int nfds, r, timeout;
 
-	backoff = BACKOFF_INIT;
-	startpaste();
-	connectandroid();
+	if (!(d->buf = malloc(CLIP_MAX)))
+		err(1, "malloc");
+	setup_signals();
+	d->srv_fd = listen_sock(d->sock_path);
 
-	while (daemonstep(srvfd))
-		continue;
+	fds[0].fd = d->srv_fd;
+	fds[0].events = POLLIN;
 
-	killwait(&pastepid);
-	disconnectandroid();
-	close(srvfd);
-	unlink(sockpath);
-	free(recvbuf);
+	for (;;) {
+		if (sigchld) {
+			sigchld = 0;
+			reap_children(d);
+		}
+		if (!running)
+			break;
+		now = monoms();
+		if (d->paste_pid < 0 && now >= d->paste_retry)
+			start_paste(d);
+		if (d->android_fd < 0 && now >= d->android_retry) {
+			connect_android(d);
+			now = monoms();
+		}
+		nfds = 1;
+		if (d->android_fd >= 0) {
+			fds[1].fd = d->android_fd;
+			fds[1].events = POLLIN;
+			nfds = 2;
+		}
+		timeout = next_timeout(d, now);
+		r = poll(fds, nfds, timeout);
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0)
+			break;
+		if (fds[0].revents & POLLIN)
+			handle_push(d);
+		if (d->android_fd >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR)))
+			handle_android(d);
+	}
+
+	kill_wait(&d->paste_pid);
+	disconnect_android(d);
+	close(d->srv_fd);
+	unlink(d->sock_path);
+	free(d->buf);
 	return 0;
 }
 
 static int
-sendlocal(const char *sockpath, uint8_t type, const char *data, size_t len)
+send_local(const char *sock_path, uint8_t type, const char *data, size_t len)
 {
 	struct sockaddr_un addr;
 	int fd, ret;
 
-	if (!len || len > CLIP_MAX)
-		return 0;
 	if ((fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0)
 		return -1;
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_family = AF_UNIX;
-	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sockpath);
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
 	if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		close(fd);
 		return -1;
 	}
-	ret = sendframe(fd, type, data, len);
+	ret = send_frame(fd, type, data, len);
 	close(fd);
 	return ret;
 }
 
 static int
-runpush(const char *sockpath, uint8_t type)
+run_push(const char *sock_path, uint8_t type)
 {
 	char *buf;
 	ssize_t len;
@@ -637,63 +656,53 @@ runpush(const char *sockpath, uint8_t type)
 
 	if (!(buf = malloc(CLIP_MAX)))
 		return -1;
-	len = readlimited(0, buf, CLIP_MAX);
+	len = read_limited(0, buf, CLIP_MAX);
 	if (len <= 0) {
 		free(buf);
 		return (len < 0) ? -1 : 0;
 	}
-	ret = sendlocal(sockpath, type, buf, (size_t)len);
+	ret = send_local(sock_path, type, buf, (size_t)len);
 	free(buf);
 	return ret;
 }
 
-static int
-hasline(const char *buf, const char *target)
-{
-	const char *p;
-	const char *nl;
-	size_t tlen, llen;
-
-	tlen = strlen(target);
-	for (p = buf; *p; p = *nl ? nl + 1 : nl) {
-		nl = strchr(p, '\n');
-		if (!nl)
-			nl = p + strlen(p);
-		llen = (size_t)(nl - p);
-		if (llen == tlen && !memcmp(p, target, tlen))
-			return 1;
-	}
-	return 0;
-}
-
-static int
-hastextmime(const char *buf)
+static const char *
+pick_mime(const char *mimes, uint8_t *type)
 {
 	const char *p;
 	const char *nl;
 	size_t llen;
+	int has_text = 0;
 
-	for (p = buf; *p; p = *nl ? nl + 1 : nl) {
-		nl = strchr(p, '\n');
-		if (!nl)
+	for (p = mimes; *p != '\0'; p = (*nl != '\0') ? nl + 1 : nl) {
+		if (!(nl = strchr(p, '\n')))
 			nl = p + strlen(p);
 		llen = (size_t)(nl - p);
-		if (llen >= 5 && !memcmp(p, "text/", 5))
-			return 1;
-		if ((llen == 11 && !memcmp(p, "UTF8_STRING", 11)) ||
-		    (llen == 6 && !memcmp(p, "STRING", 6)) ||
-		    (llen == 4 && !memcmp(p, "TEXT", 4)))
-			return 1;
+		if (llen == 9 && memcmp(p, "image/png", 9) == 0) {
+			*type = MSG_IMAGE;
+			return "image/png";
+		}
+		if (llen >= 5 && memcmp(p, "text/", 5) == 0)
+			has_text = 1;
+		else if ((llen == 11 && memcmp(p, "UTF8_STRING", 11) == 0) ||
+		    (llen == 6 && memcmp(p, "STRING", 6) == 0) ||
+		    (llen == 4 && memcmp(p, "TEXT", 4) == 0))
+			has_text = 1;
 	}
-	return 0;
+	if (has_text) {
+		*type = MSG_TEXT;
+		return "text";
+	}
+	return NULL;
 }
 
 static int
-runwatch(const char *sockpath)
+run_watch(const char *sock_path)
 {
 	char mimes[4096];
-	char *listargs[] = { "wl-paste", "-l", NULL };
-	char *pasteargs[] = { "wl-paste", "-n", "-t", NULL, NULL };
+	char *list_args[3];
+	char *paste_args[5];
+	const char *mime;
 	char *buf;
 	ssize_t len;
 	uint8_t type;
@@ -704,75 +713,116 @@ runwatch(const char *sockpath)
 		if (devnull > 0)
 			close(devnull);
 	}
-	len = capturecmd(listargs, mimes, sizeof(mimes) - 1);
+	list_args[0] = "wl-paste";
+	list_args[1] = "-l";
+	list_args[2] = NULL;
+	len = capture_cmd(list_args, mimes, sizeof(mimes) - 1);
 	if (len <= 0)
 		return 0;
 	mimes[len] = '\0';
-	if (hasline(mimes, "image/png")) {
-		type = MSG_IMAGE;
-		pasteargs[3] = "image/png";
-	} else if (hastextmime(mimes)) {
-		type = MSG_TEXT;
-		pasteargs[3] = "text";
-	} else {
+	if (!(mime = pick_mime(mimes, &type)))
 		return 0;
-	}
 	if (!(buf = malloc(CLIP_MAX)))
 		return -1;
-	len = capturecmd(pasteargs, buf, CLIP_MAX);
+	paste_args[0] = "wl-paste";
+	paste_args[1] = "-n";
+	paste_args[2] = "-t";
+	paste_args[3] = (char *)mime;
+	paste_args[4] = NULL;
+	len = capture_cmd(paste_args, buf, CLIP_MAX);
 	if (len <= 0) {
 		free(buf);
 		return 0;
 	}
-	ret = sendlocal(sockpath, type, buf, (size_t)len);
+	ret = send_local(sock_path, type, buf, (size_t)len);
 	free(buf);
 	return ret;
 }
 
 static void
-usage(void)
+usage(const char *argv0)
 {
-	fprintf(stderr, "usage: %s [-p [-i]] [-W] [-v] [ip[:port]]\n", argv0);
+	fprintf(stderr, "usage: %s [-W] [-p [-i]] [-v] [ip[:port]]\n", argv0);
 	exit(1);
 }
 
 static void
-parseaddr(char *arg)
+parse_addr(const char *arg, char *ip, size_t ipsz, int *port, const char *argv0)
 {
-	char *colon;
+	struct in_addr in;
+	const char *colon;
 	char *end;
 	long val;
-	int n;
+	size_t iplen;
 
-	n = snprintf(targetip, sizeof(targetip), "%s", arg);
-	if (n < 0 || (size_t)n >= sizeof(targetip) || !*targetip)
-		usage();
-	if (!(colon = strchr(targetip, ':')))
+	if (*arg == '\0')
+		usage(argv0);
+	colon = strchr(arg, ':');
+	iplen = colon ? (size_t)(colon - arg) : strlen(arg);
+	if (!iplen || iplen >= ipsz)
+		usage(argv0);
+	memcpy(ip, arg, iplen);
+	ip[iplen] = '\0';
+	if (inet_pton(AF_INET, ip, &in) <= 0)
+		usage(argv0);
+	if (!colon)
 		return;
-	if (colon == targetip)
-		usage();
-	*colon = '\0';
+	if (colon[1] < '0' || colon[1] > '9')
+		usage(argv0);
 	errno = 0;
 	val = strtol(colon + 1, &end, 10);
-	if (errno || end == colon + 1 || *end || val <= 0 || val > 65535)
-		usage();
-	targetport = (int)val;
+	if (errno || *end != '\0' || val <= 0 || val > 65535)
+		usage(argv0);
+	*port = (int)val;
+}
+
+static void
+set_sock_path(char *buf, size_t cap)
+{
+	const char *runtime_dir;
+	int n;
+
+	runtime_dir = getenv("XDG_RUNTIME_DIR");
+	if (runtime_dir && *runtime_dir != '\0')
+		n = snprintf(buf, cap, "%s/%s", runtime_dir, SOCK_NAME);
+	else
+		n = snprintf(buf, cap, FALLBACK_SOCK, (unsigned int)getuid());
+	if (n < 0 || (size_t)n >= cap)
+		errx(1, "socket path too long");
+}
+
+static void
+init_daemon(struct daemon *d, const char *argv0, const char *sock_path, const char *addr)
+{
+	memset(d, 0, sizeof(*d));
+	d->argv0 = argv0;
+	d->sock_path = sock_path;
+	snprintf(d->ip, sizeof(d->ip), "%s", DEFAULT_HOST);
+	d->port = DEFAULT_PORT;
+	d->paste_pid = -1;
+	d->bridge_pid = -1;
+	d->srv_fd = -1;
+	d->android_fd = -1;
+	d->backoff = BACKOFF_INIT;
+	if (addr)
+		parse_addr(addr, d->ip, sizeof(d->ip), &d->port, argv0);
 }
 
 int
 main(int argc, char *argv[])
 {
-	const char *runtimedir;
-	char sockpath[sizeof(((struct sockaddr_un *)0)->sun_path)];
-	int ch, n, push = 0, watch = 0;
-	uint8_t pushtype = MSG_TEXT;
+	struct daemon d;
+	const char *argv0 = "clip-sync";
+	char sock_path[sizeof(((struct sockaddr_un *)NULL)->sun_path)];
+	int ch, push = 0, watch = 0;
+	uint8_t push_type = MSG_TEXT;
 
 	if (argc && argv[0])
 		argv0 = argv[0];
 	while ((ch = getopt(argc, argv, "ipvW")) >= 0) {
 		switch (ch) {
 		case 'i':
-			pushtype = MSG_IMAGE;
+			push_type = MSG_IMAGE;
 			break;
 		case 'p':
 			push = 1;
@@ -784,34 +834,24 @@ main(int argc, char *argv[])
 			watch = 1;
 			break;
 		default:
-			usage();
+			usage(argv0);
 		}
 	}
 	argc -= optind;
 	argv += optind;
 
-	runtimedir = getenv("XDG_RUNTIME_DIR");
-	if (runtimedir && *runtimedir)
-		n = snprintf(sockpath, sizeof(sockpath), "%s/%s", runtimedir, SOCK_NAME);
-	else
-		n = snprintf(sockpath, sizeof(sockpath), FALLBACK_SOCK, (unsigned int)getuid());
-	if (n < 0 || (size_t)n >= sizeof(sockpath))
-		errx(1, "socket path too long");
+	if ((!push && push_type != MSG_TEXT) || (push && (argc || watch)) || (watch && argc))
+		usage(argv0);
+	if (!push && !watch && argc > 1)
+		usage(argv0);
 
-	if (push) {
-		if (argc || watch)
-			usage();
-		return (runpush(sockpath, pushtype) < 0) ? 1 : 0;
-	}
-	if (watch) {
-		if (argc)
-			usage();
-		return (runwatch(sockpath) < 0) ? 1 : 0;
-	}
-	if (argc > 1)
-		usage();
-	if (argc == 1)
-		parseaddr(argv[0]);
+	set_sock_path(sock_path, sizeof(sock_path));
+	signal(SIGPIPE, SIG_IGN);
+	if (push)
+		return (run_push(sock_path, push_type) < 0) ? 1 : 0;
+	if (watch)
+		return (run_watch(sock_path) < 0) ? 1 : 0;
 
-	return rundaemon(sockpath);
+	init_daemon(&d, argv0, sock_path, argc ? argv[0] : NULL);
+	return run_daemon(&d);
 }
